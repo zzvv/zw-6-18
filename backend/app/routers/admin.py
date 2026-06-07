@@ -2,11 +2,12 @@ from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.orm import Session
 from sqlalchemy import func
 from datetime import datetime, timedelta
-from typing import List
+from typing import List, Optional
 from app.core.database import get_db
 from app.dependencies import require_role
 from app.models import User, WorkerProfile, ServiceCategory, Service, Order, WorkerSchedule
 from app.schemas import CategoryBase, CategoryOut, ServiceBase, ServiceOut, StatsOut
+from app.utils import check_service_area_match
 
 router = APIRouter(prefix="/admin", tags=["Admin"])
 
@@ -62,10 +63,24 @@ def list_orders(status: str = None, db: Session = Depends(get_db), _=Depends(req
     return [{"id": o.id, "order_no": o.order_no, "status": o.status, "address": o.address, "service_date": o.service_date, "created_at": o.created_at, "customer_id": o.customer_id, "worker_id": o.worker_id} for o in orders]
 
 @router.post("/orders/{oid}/assign", response_model=dict)
-def assign_order(oid: int, worker_id: int, db: Session = Depends(get_db), _=Depends(require_role("admin"))):
+def assign_order(oid: int, worker_id: int, force_assign: bool = False, db: Session = Depends(get_db), _=Depends(require_role("admin"))):
     order = db.query(Order).filter(Order.id == oid).first()
     if not order:
         raise HTTPException(status_code=404, detail="Order not found")
+    worker_profile = db.query(WorkerProfile).filter(WorkerProfile.user_id == worker_id).first()
+    if worker_profile:
+        matched, order_district, worker_area = check_service_area_match(order.address, worker_profile.service_area or "")
+        if not matched and not force_assign:
+            raise HTTPException(
+                status_code=400,
+                detail={
+                    "code": "AREA_MISMATCH",
+                    "message": "家政人员服务区域与订单地址不在同一行政区",
+                    "order_address": order.address,
+                    "order_district": order_district,
+                    "worker_service_area": worker_area
+                }
+            )
     order.worker_id = worker_id
     order.status = "assigned"
     db.commit()
@@ -114,3 +129,58 @@ def update_service(sid: int, data: ServiceBase, db: Session = Depends(get_db), _
     db.commit()
     db.refresh(s)
     return s
+
+@router.get("/workers/for-assign", response_model=List[dict])
+def list_workers_for_assign(order_id: Optional[int] = None, db: Session = Depends(get_db), _=Depends(require_role("admin"))):
+    rows = db.query(User, WorkerProfile).join(WorkerProfile, User.id == WorkerProfile.user_id).filter(
+        User.role == "worker", WorkerProfile.status == "approved"
+    ).all()
+    order = None
+    if order_id:
+        order = db.query(Order).filter(Order.id == order_id).first()
+    result = []
+    for u, p in rows:
+        item = {
+            "id": u.id,
+            "username": u.username,
+            "real_name": u.real_name,
+            "phone": u.phone,
+            "service_area": p.service_area,
+            "rating": float(p.rating) if p.rating else None,
+            "review_count": p.review_count,
+            "experience": p.experience,
+            "area_matched": None,
+            "order_district": None,
+        }
+        if order and p.service_area:
+            matched, order_district, _ = check_service_area_match(order.address, p.service_area)
+            item["area_matched"] = matched
+            item["order_district"] = order_district
+        result.append(item)
+    return result
+
+@router.get("/orders/{oid}/recommend-workers", response_model=List[dict])
+def recommend_workers(oid: int, db: Session = Depends(get_db), _=Depends(require_role("admin"))):
+    order = db.query(Order).filter(Order.id == oid).first()
+    if not order:
+        raise HTTPException(status_code=404, detail="Order not found")
+    rows = db.query(User, WorkerProfile).join(WorkerProfile, User.id == WorkerProfile.user_id).filter(
+        User.role == "worker", WorkerProfile.status == "approved"
+    ).all()
+    result = []
+    for u, p in rows:
+        matched, order_district, _ = check_service_area_match(order.address, p.service_area or "")
+        result.append({
+            "id": u.id,
+            "username": u.username,
+            "real_name": u.real_name,
+            "phone": u.phone,
+            "service_area": p.service_area,
+            "rating": float(p.rating) if p.rating else None,
+            "review_count": p.review_count,
+            "experience": p.experience,
+            "area_matched": matched,
+            "order_district": order_district,
+        })
+    result.sort(key=lambda x: (0 if x["area_matched"] else 1, -(x["rating"] or 0), -(x["experience"] or 0)))
+    return result
